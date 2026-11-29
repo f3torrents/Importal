@@ -1,0 +1,10 @@
+/target
+**/target
+*.AppImage
+*.AppImage.sha256
+.work/
+.tools/
+.build/
+*.zip
+*.log
+.DS_Store

@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a reproducible problem with Importal
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug.
+
+        Please do **not** attach personal photos, private filenames or full
+        filesystem paths. A synthetic example or redacted log is enough.
+  - type: input
+    id: version
+    attributes:
+      label: Importal version
+      description: The version shown in the app footer, or the AppImage filename.
+      placeholder: "0.2.0"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Distribution and desktop
+      description: Distribution version and desktop environment, for example Fedora 45 / KDE Plasma.
+      placeholder: "Fedora 45 / KDE Plasma"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How are you running Importal?
+      options:
+        - GitHub release AppImage
+        - Built from source
+        - Other (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What did you do, and what happened?
+      placeholder: |
+        1. Mount an SD card...
+        2. Scan...
+        3. Scroll...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Paste terminal output, journal entries or a cropped screenshot. Redact personal paths if needed.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues for a duplicate.
+          required: true
+        - label: I removed personal media and private paths from this report.
+          required: true

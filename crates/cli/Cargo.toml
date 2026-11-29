@@ -1,0 +1,21 @@
+[package]
+name = "import-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gexiv2 = ["import-core/gexiv2"]
+
+[[bin]]
+name = "importal"
+path = "src/main.rs"
+
+[dependencies]
+import-core = { path = "../core" }
+clap.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+anyhow.workspace = true

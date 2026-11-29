@@ -1,0 +1,27 @@
+[package]
+name = "import-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Fast GExiv2-backed metadata reading. Requires the GExiv2 development package.
+gexiv2 = ["dep:rexiv2"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+walkdir.workspace = true
+dirs.workspace = true
+blake3.workspace = true
+rusqlite.workspace = true
+image.workspace = true
+rexiv2 = { workspace = true, optional = true }
+chrono.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

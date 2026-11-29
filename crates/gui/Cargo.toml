@@ -1,0 +1,21 @@
+[package]
+name = "import-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gexiv2 = ["import-core/gexiv2"]
+
+[[bin]]
+name = "importal-gui"
+path = "src/main.rs"
+
+[dependencies]
+import-core = { path = "../core" }
+gtk4 = { version = "0.11", features = ["v4_12"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }
+chrono.workspace = true
+dirs.workspace = true

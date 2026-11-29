@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Importal
+GenericName=Photo and Video Importer
+Comment=Import photos and videos from removable media
+Exec=importal-gui
+Icon=importal
+Terminal=false
+Categories=Graphics;Photography;
+MimeType=x-content/image-dcf
+StartupWMClass=io.github.importal.Importal
+Keywords=photo;import;download;card;raw;

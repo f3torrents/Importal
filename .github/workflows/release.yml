@@ -1,0 +1,178 @@
+name: Release AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            build-essential \
+            binutils \
+            file \
+            curl \
+            patchelf \
+            squashfs-tools \
+            libglib2.0-bin \
+            desktop-file-utils \
+            shared-mime-info \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libgexiv2-dev \
+            libexiv2-dev \
+            libgdk-pixbuf-2.0-dev \
+            adwaita-icon-theme \
+            libgtk-4-bin \
+            librsvg2-common \
+            ffmpeg
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches the Cargo version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "Cargo version: ${version}"
+          echo "Git tag: ${GITHUB_REF_NAME}"
+          test "v${version}" = "${GITHUB_REF_NAME}"
+
+      - name: Build release binaries
+        run: cargo build --release -p import-gui -p import-cli --features gexiv2
+
+      - name: Build the AppImage
+        run: |
+          set -euo pipefail
+
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          appdir="$RUNNER_TEMP/Importal.AppDir"
+          tools="$RUNNER_TEMP/appimage-tools"
+          rm -rf "$appdir" "$tools"
+          mkdir -p "$appdir/usr/bin" \
+                   "$appdir/usr/share/applications" \
+                   "$appdir/usr/share/icons/hicolor/512x512/apps" \
+                   "$tools"
+
+          install -Dm755 target/release/importal-gui "$appdir/usr/bin/importal-gui"
+          install -Dm755 target/release/importal "$appdir/usr/bin/importal"
+          install -Dm644 docs/app-icon.png \
+            "$appdir/usr/share/icons/hicolor/512x512/apps/importal.png"
+
+          cat > "$appdir/usr/share/applications/io.github.importal.Importal.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Importal
+          Comment=Photo & video importer
+          Exec=importal-gui
+          Icon=importal
+          Terminal=false
+          Categories=Graphics;Photography;
+          StartupWMClass=importal-gui
+          DESKTOP
+          cp "$appdir/usr/share/applications/io.github.importal.Importal.desktop" \
+             "$appdir/io.github.importal.Importal.desktop"
+
+          curl -L --fail --silent --show-error \
+            -o "$tools/linuxdeploy-x86_64.AppImage" \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -L --fail --silent --show-error \
+            -o "$tools/linuxdeploy-plugin-gtk.sh" \
+            https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          curl -L --fail --silent --show-error \
+            -o "$tools/appimagetool-x86_64.AppImage" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$tools"/*.AppImage "$tools/linuxdeploy-plugin-gtk.sh"
+
+          export PATH="$tools:$PATH"
+          export LINUXDEPLOY="$tools/linuxdeploy-x86_64.AppImage"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export DEPLOY_GTK_VERSION=4
+
+          "$LINUXDEPLOY" --appdir "$appdir" --plugin gtk \
+            --desktop-file "$appdir/io.github.importal.Importal.desktop" \
+            --icon-file "$appdir/usr/share/icons/hicolor/512x512/apps/importal.png"
+
+          # Bundle the Adwaita icon theme and our symbolic logo. KDE desktops
+          # often do not ship the icon names used by the GTK interface.
+          adwaita=/usr/share/icons/Adwaita
+          install -d "$appdir/usr/share/icons/Adwaita"
+          for part in index.theme icon-theme.cache symbolic scalable 16x16 legacy; do
+            if [[ -e "$adwaita/$part" ]]; then
+              cp -a "$adwaita/$part" "$appdir/usr/share/icons/Adwaita/"
+            fi
+          done
+          install -Dm644 .github/assets/importal-symbolic.svg \
+            "$appdir/usr/share/icons/Adwaita/scalable/apps/importal-symbolic.svg"
+          install -Dm644 .github/assets/importal-symbolic.svg \
+            "$appdir/usr/share/icons/hicolor/scalable/apps/importal-symbolic.svg"
+
+          # The GTK plugin does not deploy GdkPixbuf's SVG loader, so symbolic
+          # icons would otherwise be blank.
+          loaders="$(find "$appdir/usr/lib" -type d -path '*gdk-pixbuf*/loaders' | head -1)"
+          svg_loader="$(find /usr/lib -name 'libpixbufloader-svg.so' | head -1)"
+          query="$(find /usr/lib -type f -name 'gdk-pixbuf-query-loaders' | head -1)"
+          test -n "$loaders" && test -n "$svg_loader" && test -n "$query"
+          cp "$svg_loader" "$loaders/"
+          GDK_PIXBUF_MODULEDIR="$loaders" "$query" 2>/dev/null |
+            sed -E "s#\"$loaders/#\"#g" > "$loaders/loaders.cache"
+
+          chmod -R a+rX "$appdir"
+          gtk4-update-icon-cache -f -t "$appdir/usr/share/icons/Adwaita" >/dev/null 2>&1 || true
+          gtk4-update-icon-cache -f -t "$appdir/usr/share/icons/hicolor" >/dev/null 2>&1 || true
+
+          # Debian 13 uses glibc 2.41; keep the AppImage at the Ubuntu 24.04
+          # baseline of 2.39 instead of bundling newer host libraries.
+          versions="$(find "$appdir" -type f -print0 | while IFS= read -r -d '' file; do
+            if file -b "$file" 2>/dev/null | grep -q ELF; then
+              readelf --version-info "$file" 2>/dev/null || true
+            fi
+          done | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu || true)"
+          max_glibc="$(printf '%s\n' "$versions" | tail -1)"
+          max_glibc="${max_glibc#GLIBC_}"
+          echo "Bundled ELF files require glibc up to ${max_glibc} (baseline 2.39)"
+          test -n "$max_glibc"
+          highest="$(printf '%s\n%s\n' 2.39 "$max_glibc" | sort -V | tail -1)"
+          test "$highest" = "2.39"
+
+          output="$GITHUB_WORKSPACE/Importal-${version}-x86_64.AppImage"
+          ARCH=x86_64 "$tools/appimagetool-x86_64.AppImage" "$appdir" "$output"
+          sha256sum "$output" > "${output}.sha256"
+
+          APPIMAGE_EXTRACT_AND_RUN=1 "$output" --appimage-extract >/dev/null
+          ./squashfs-root/usr/bin/importal --version
+          rm -rf ./squashfs-root
+
+      - name: Upload the AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Importal-AppImage
+          path: |
+            Importal-*-x86_64.AppImage
+            Importal-*-x86_64.AppImage.sha256
+          if-no-files-found: error
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          gh release create "${GITHUB_REF_NAME}" \
+            "Importal-${version}-x86_64.AppImage" \
+            "Importal-${version}-x86_64.AppImage.sha256" \
+            --title "Importal ${version}" \
+            --generate-notes

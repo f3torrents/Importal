@@ -7,6 +7,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Importal uses a three-part version with a single-digit patch component:
 `0.2.0` … `0.2.9`, then `0.3.0`. This avoids versions like `0.1.10`.
 
+## [0.2.5] - 2026-12-01
+
+### Fixed
+
+- Thumbnails now apply EXIF orientation, so portrait photos are shown upright.
+  Existing thumbnails are invalidated once so previously cached unrotated
+  previews are regenerated.
+
 ## [0.2.4] - 2026-12-01
 
 ### Changed

@@ -61,7 +61,9 @@ impl ThumbnailCache {
     /// Return the cache path for a media item, without creating anything.
     pub fn path_for(&self, media: &ScannedMedia) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"thumbnail-v1");
+        // v2: thumbnails are now generated with EXIF orientation applied.
+        // Bump this whenever existing cached images may need regeneration.
+        hasher.update(b"thumbnail-v2");
         hasher.update(media.path.to_string_lossy().as_bytes());
         hasher.update(&media.size.to_le_bytes());
         hasher.update(&media.modified.unwrap_or(0).to_le_bytes());
@@ -304,6 +306,19 @@ mod tests {
 
         let reused = cache.get_or_create(&media(&source)).unwrap().unwrap();
         assert_eq!(thumbnail, reused);
+    }
+
+    #[test]
+    fn applies_exif_orientation() {
+        let source = DynamicImage::ImageRgb8(RgbImage::new(20, 10));
+
+        assert_eq!(orient(source.clone(), Some(6)).width(), 10);
+        assert_eq!(orient(source.clone(), Some(6)).height(), 20);
+        assert_eq!(orient(source.clone(), Some(8)).width(), 10);
+        assert_eq!(orient(source.clone(), Some(8)).height(), 20);
+        assert_eq!(orient(source.clone(), Some(3)).width(), 20);
+        assert_eq!(orient(source.clone(), Some(3)).height(), 10);
+        assert_eq!(orient(source, None).width(), 20);
     }
 
     #[test]

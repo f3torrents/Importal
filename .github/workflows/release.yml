@@ -170,16 +170,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           appimage="Importal-${version}-x86_64.AppImage"
           checksum="${appimage}.sha256"
 
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "$appimage" "$checksum" --clobber
-            gh release edit "${GITHUB_REF_NAME}" --latest
-          else
-            gh release create "${GITHUB_REF_NAME}" \
-              "$appimage" "$checksum" \
-              --title "Importal ${version}" \
-              --generate-notes
-          fi
+          # Replace any existing, possibly incomplete release for this tag so
+          # the workflow is idempotent when a tag is re-pushed.
+          gh release delete "${GITHUB_REF_NAME}" --yes --cleanup-tag=false 2>/dev/null || true
+          gh release create "${GITHUB_REF_NAME}" \
+            "$appimage" "$checksum" \
+            --title "Importal ${version}" \
+            --generate-notes \
+            --latest

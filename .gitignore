@@ -1,4 +1,6 @@
 /target
+packaging/
+scripts/
 **/target
 *.AppImage
 *.AppImage.sha256

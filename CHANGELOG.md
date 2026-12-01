@@ -7,6 +7,50 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Importal uses a three-part version with a single-digit patch component:
 `0.2.0` … `0.2.9`, then `0.3.0`. This avoids versions like `0.1.10`.
 
+## [0.2.4] - 2026-12-01
+
+### Changed
+
+- Photo ordering now uses embedded capture time when available, falling back to
+  file modification time. RAW and paired JPEG files are grouped under the same
+  timestamp so they stay adjacent in the grid.
+- The GUI now watches the source directory handles and automatically rescans
+  when files are created, deleted, moved or renamed.
+
+### Fixed
+
+- Files deleted from a memory card while Importal is open disappear after the
+  automatic rescan instead of remaining importable.
+
+## [0.2.3] - 2026-12-01
+
+### Fixed
+
+- Changing “Ignore JPEGs with a RAW counterpart” now rescans the current
+  source, so already-loaded previews and the import list update immediately
+  instead of waiting for the next manual scan.
+
+## [0.2.2] - 2026-11-30
+
+### Fixed
+
+- The AppImage now bundles the Adwaita icon theme, so toolbar, density and
+  folder icons no longer disappear on distributions that do not ship it.
+- The header logo is now a symbolic icon and follows the configured accent
+  color.
+- The scrollbar active state now uses the configured accent color instead of
+  the desktop theme's default blue.
+
+## [0.2.1] - 2026-11-29
+
+### Fixed
+
+- AppImage builds now enforce an Ubuntu 24.04 / glibc 2.39 baseline. The
+  previous local build bundled Fedora 45 libraries requiring GLIBC_2.43/2.44,
+  which prevented startup on Debian 13 (glibc 2.41).
+- Added a glibc compatibility check that fails packaging if bundled ELF files
+  require a newer baseline.
+
 ## [0.2.0] - 2026-11-28
 
 ### Changed

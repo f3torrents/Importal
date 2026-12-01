@@ -37,9 +37,9 @@ cargo build --workspace --release --all-features
 Commit the version bump, then create and push a matching tag:
 
 ```bash
-git tag v0.2.1
+git tag v0.2.3
 git push origin main
-git push origin v0.2.1
+git push origin v0.2.3
 ```
 
 The `Release` workflow builds the AppImage, writes a `.sha256` file and creates

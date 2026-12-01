@@ -31,6 +31,10 @@ const CSS: &str = r#"
 @define-color accent_color __ACCENT__;
 @define-color accent_bg_color __ACCENT__;
 @define-color accent_fg_color __ACCENT_FG__;
+
+.app-logo {
+    color: __ACCENT__;
+}
 @define-color window_bg_color #222222;
 @define-color window_fg_color #f2f2f2;
 @define-color view_bg_color #232323;
@@ -299,6 +303,25 @@ link {
 
 :focus-visible {
     outline-color: __ACCENT__;
+}
+
+scrollbar slider,
+scrollbar > range > trough > slider {
+    background-image: none;
+    background-color: alpha(@window_fg_color, 0.35);
+    border: none;
+}
+
+scrollbar slider:hover,
+scrollbar > range > trough > slider:hover {
+    background-image: none;
+    background-color: alpha(@window_fg_color, 0.5);
+}
+
+scrollbar slider:active,
+scrollbar > range > trough > slider:active {
+    background-image: none;
+    background-color: __ACCENT__;
 }
 
 .grid-icon {
@@ -586,6 +609,8 @@ struct Ui {
     grid_building: Rc<Cell<bool>>,
     grid_build: Rc<Cell<u64>>,
     grid_density: Rc<Cell<GridDensity>>,
+    source_monitors: Rc<RefCell<Vec<gio::FileMonitor>>>,
+    source_refresh_pending: Rc<Cell<bool>>,
     css_provider: gtk::CssProvider,
     selected: Rc<RefCell<Vec<bool>>>,
     highlighted: Rc<RefCell<Vec<bool>>>,
@@ -606,19 +631,44 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+fn install_icon_search_paths() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let theme = gtk::IconTheme::for_display(&display);
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        theme.add_search_path(Path::new(&appdir).join("usr/share/icons"));
+    }
+    // Development builds run from a checkout; installed/AppImage builds use
+    // their bundled hicolor/Adwaita theme instead.
+    let dev_icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/icons");
+    if dev_icons.is_dir() {
+        theme.add_search_path(&dev_icons);
+    }
+}
+
 fn app_logo() -> gtk::Image {
-    let loader = gtk::gdk_pixbuf::PixbufLoader::new();
-    let pixbuf = loader
-        .write(include_bytes!("../../../docs/app-icon.png"))
-        .ok()
-        .and_then(|_| loader.close().ok())
-        .and_then(|_| loader.pixbuf());
-    let image = match pixbuf {
-        Some(pixbuf) => {
-            let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
-            gtk::Image::from_paintable(Some(&texture))
+    let symbolic = gtk::gdk::Display::default()
+        .map(|display| gtk::IconTheme::for_display(&display).has_icon("importal-symbolic"))
+        .unwrap_or(false);
+    let image = if symbolic {
+        let image = gtk::Image::from_icon_name("importal-symbolic");
+        image.add_css_class("app-logo");
+        image
+    } else {
+        let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+        let pixbuf = loader
+            .write(include_bytes!("../../../docs/app-icon.png"))
+            .ok()
+            .and_then(|_| loader.close().ok())
+            .and_then(|_| loader.pixbuf());
+        match pixbuf {
+            Some(pixbuf) => {
+                let texture = gtk::gdk::Texture::for_pixbuf(&pixbuf);
+                gtk::Image::from_paintable(Some(&texture))
+            }
+            None => gtk::Image::from_icon_name("importal"),
         }
-        None => gtk::Image::from_icon_name("importal"),
     };
     image.set_pixel_size(44);
     image.set_valign(gtk::Align::Center);
@@ -635,8 +685,18 @@ fn build_ui(app: &adw::Application) {
         settings.set_gtk_theme_name(Some("Adwaita:dark"));
         settings.set_gtk_icon_theme_name(Some("Adwaita"));
         settings.set_gtk_application_prefer_dark_theme(true);
+        // KDE/XSettings can replace the icon theme with Papirus/Breeze after
+        // startup; those themes lack several symbolic names used by the UI.
+        // Reassert the bundled Adwaita theme whenever the setting changes.
+        let settings_for_icons = settings.clone();
+        settings.connect_gtk_icon_theme_name_notify(move |settings| {
+            if settings.gtk_icon_theme_name().as_deref() != Some("Adwaita") {
+                settings_for_icons.set_gtk_icon_theme_name(Some("Adwaita"));
+            }
+        });
     }
     adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+    install_icon_search_paths();
 
     let config = match Config::load() {
         Ok(config) => config,
@@ -958,6 +1018,8 @@ fn build_ui(app: &adw::Application) {
         grid_building: Rc::new(Cell::new(false)),
         grid_build: Rc::new(Cell::new(0)),
         grid_density: Rc::new(Cell::new(config.borrow().grid_density)),
+        source_monitors: Rc::new(RefCell::new(Vec::new())),
+        source_refresh_pending: Rc::new(Cell::new(false)),
         css_provider,
         selected: Rc::new(RefCell::new(Vec::new())),
         highlighted: Rc::new(RefCell::new(Vec::new())),
@@ -1575,7 +1637,10 @@ fn start_scan(ui: Ui) {
         return;
     }
 
-    let options = ScanOptions::new(source).with_config(&ui.config.borrow());
+    let mut options = ScanOptions::new(source).with_config(&ui.config.borrow());
+    // Capture time is used for newest-first ordering and keeps paired RAW/JPEG
+    // files together even when their modification times differ.
+    options.extract_metadata = true;
     let token = ui.scan_token.get().wrapping_add(1);
     ui.scan_token.set(token);
 
@@ -1616,13 +1681,50 @@ fn poll_scan(ui: Ui, receiver: Receiver<std::result::Result<ScanReport, String>>
     });
 }
 
+fn media_timestamp(media: &ScannedMedia) -> i64 {
+    media
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.captured_at)
+        .map(|captured| captured.and_utc().timestamp())
+        .or_else(|| media.modified.map(|seconds| seconds as i64))
+        .unwrap_or(0)
+}
+
+fn media_group_key(media: &ScannedMedia) -> Option<(PathBuf, String)> {
+    let parent = media.path.parent()?.to_path_buf();
+    let stem = media.path.file_stem()?.to_str()?.to_ascii_lowercase();
+    Some((parent, stem))
+}
+
 fn apply_scan(ui: &Ui, mut report: ScanReport) {
     ui.grid_build.set(ui.grid_build.get().wrapping_add(1));
+    // Group a RAW and its paired JPEG under one timestamp so they remain
+    // adjacent even if the filesystem modification times differ.
+    let mut group_times: HashMap<(PathBuf, String), i64> = HashMap::new();
+    for media in &report.media {
+        if let Some(key) = media_group_key(media) {
+            let timestamp = media_timestamp(media);
+            group_times
+                .entry(key)
+                .and_modify(|current| *current = (*current).max(timestamp))
+                .or_insert(timestamp);
+        }
+    }
     report.media.sort_by(|left, right| {
-        right
-            .modified
-            .unwrap_or(0)
-            .cmp(&left.modified.unwrap_or(0))
+        let left_key = media_group_key(left);
+        let right_key = media_group_key(right);
+        let left_time = left_key
+            .as_ref()
+            .and_then(|key| group_times.get(key).copied())
+            .unwrap_or_else(|| media_timestamp(left));
+        let right_time = right_key
+            .as_ref()
+            .and_then(|key| group_times.get(key).copied())
+            .unwrap_or_else(|| media_timestamp(right));
+        right_time
+            .cmp(&left_time)
+            .then_with(|| right_key.cmp(&left_key))
             .then_with(|| right.path.cmp(&left.path))
     });
     ui.media_list.remove_all();
@@ -1653,6 +1755,7 @@ fn apply_scan(ui: &Ui, mut report: ScanReport) {
     ui.imported.replace(imported_flags);
 
     ui.media.replace(report.media);
+    install_source_monitors(ui);
     update_count_label(ui);
 
     let has_media = !ui.media.borrow().is_empty();
@@ -1674,6 +1777,53 @@ fn apply_scan(ui: &Ui, mut report: ScanReport) {
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
             start_import(ui);
         });
+    }
+}
+
+fn install_source_monitors(ui: &Ui) {
+    ui.source_monitors.borrow_mut().clear();
+    let directories: HashSet<PathBuf> = ui
+        .media
+        .borrow()
+        .iter()
+        .filter_map(|media| media.path.parent().map(Path::to_path_buf))
+        .collect();
+    for directory in directories {
+        let file = gio::File::for_path(&directory);
+        let Ok(monitor) = file.monitor_directory(
+            gio::FileMonitorFlags::WATCH_MOVES,
+            None::<&gio::Cancellable>,
+        ) else {
+            continue;
+        };
+        let ui_monitor = ui.clone();
+        monitor.connect_changed(move |_, _, _, event| {
+            if !matches!(
+                event,
+                gio::FileMonitorEvent::Deleted
+                    | gio::FileMonitorEvent::Created
+                    | gio::FileMonitorEvent::MovedIn
+                    | gio::FileMonitorEvent::MovedOut
+                    | gio::FileMonitorEvent::Renamed
+            ) {
+                return;
+            }
+            if ui_monitor.source_refresh_pending.replace(true) {
+                return;
+            }
+            let ui_timeout = ui_monitor.clone();
+            glib::timeout_add_local_once(Duration::from_millis(700), move || {
+                ui_timeout.source_refresh_pending.set(false);
+                if ui_timeout.busy.get() {
+                    return;
+                }
+                let source = ui_timeout.source.text().trim().to_owned();
+                if !source.is_empty() && Path::new(&source).is_dir() {
+                    start_scan(ui_timeout.clone());
+                }
+            });
+        });
+        ui.source_monitors.borrow_mut().push(monitor);
     }
 }
 
@@ -2224,6 +2374,7 @@ fn open_preferences(ui: Ui) {
 }
 
 fn apply_preferences(ui: &Ui, rows: &PreferenceRows) {
+    let previous_ignore_jpeg = ui.config.borrow().ignore_jpeg_when_raw_exists;
     let mut config = ui.config.borrow_mut();
     config.photo_destination = path_from_text(&rows.photo_destination.text());
     config.video_destination = path_from_text(&rows.video_destination.text());
@@ -2259,6 +2410,7 @@ fn apply_preferences(ui: &Ui, rows: &PreferenceRows) {
     config.follow_symlinks = rows.follow_symlinks.is_active();
     config.eject_after_import = rows.eject_after_import.is_active();
 
+    let ignore_jpeg_changed = config.ignore_jpeg_when_raw_exists != previous_ignore_jpeg;
     if let Err(error) = config.save() {
         eprintln!("Could not save preferences: {error}");
         return;
@@ -2269,6 +2421,13 @@ fn apply_preferences(ui: &Ui, rows: &PreferenceRows) {
     refresh_destination_summary(ui);
     ui.css_provider
         .load_from_string(&css_for(accent_color, &accent_custom));
+
+    // The preference only affects a scan, not the media list that is already
+    // displayed. Rescan the current source so toggling it immediately changes
+    // which files are previewed and importable.
+    if ignore_jpeg_changed && !ui.busy.get() && !ui.media.borrow().is_empty() {
+        start_scan(ui.clone());
+    }
 }
 
 fn path_from_text(text: &str) -> Option<PathBuf> {

@@ -16,7 +16,7 @@ body:
     attributes:
       label: Importal version
       description: The version shown in the app footer, or the AppImage filename.
-      placeholder: "0.2.0"
+      placeholder: "0.2.4"
     validations:
       required: true
   - type: input

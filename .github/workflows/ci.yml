@@ -26,6 +26,9 @@ jobs:
             libgexiv2-dev \
             libexiv2-dev \
             libgdk-pixbuf-2.0-dev \
+            adwaita-icon-theme \
+            libgtk-4-bin \
+            librsvg2-common \
             ffmpeg
 
       - name: Install Rust toolchain

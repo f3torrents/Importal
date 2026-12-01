@@ -333,6 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_paired_jpegs_when_not_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        touch(&temp.path().join("IMG_0001.NEF"), b"raw");
+        touch(&temp.path().join("IMG_0001.JPG"), b"jpeg");
+
+        let mut options = ScanOptions::new(temp.path());
+        options.extract_metadata = false;
+        options.ignore_jpeg_when_raw_exists = false;
+        let report = scan(&options).unwrap();
+
+        assert_eq!(report.photo_count(), 2);
+        assert!(report.ignored_jpegs.is_empty());
+        assert!(report
+            .media
+            .iter()
+            .any(|media| media.path.ends_with("IMG_0001.JPG")));
+        assert!(report
+            .media
+            .iter()
+            .any(|media| media.path.ends_with("IMG_0001.NEF")));
+    }
+
+    #[test]
     fn skips_ignored_directories() {
         let temp = tempfile::tempdir().unwrap();
         touch(&temp.path().join("IMG_0001.JPG"), b"jpeg");

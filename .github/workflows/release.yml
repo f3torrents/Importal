@@ -171,8 +171,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          gh release create "${GITHUB_REF_NAME}" \
-            "Importal-${version}-x86_64.AppImage" \
-            "Importal-${version}-x86_64.AppImage.sha256" \
-            --title "Importal ${version}" \
-            --generate-notes
+          appimage="Importal-${version}-x86_64.AppImage"
+          checksum="${appimage}.sha256"
+
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "$appimage" "$checksum" --clobber
+            gh release edit "${GITHUB_REF_NAME}" --latest
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "$appimage" "$checksum" \
+              --title "Importal ${version}" \
+              --generate-notes
+          fi

@@ -7,6 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Importal uses a three-part version with a single-digit patch component:
 `0.2.0` … `0.2.9`, then `0.3.0`. This avoids versions like `0.1.10`.
 
+## [0.2.7] - 2026-12-02
+
+### Changed
+
+- Renamed the “Open preferences” shortcut entry to “Preferences”.
+
+### Fixed
+
+- Import completion summaries no longer open with their text shown as
+  selected.
+
 ## [0.2.6] - 2026-12-02
 
 ### Changed

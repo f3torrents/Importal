@@ -86,6 +86,15 @@ popover {
     color: #f2f2f2;
 }
 
+.shortcut-key {
+    font-family: monospace;
+    font-size: 0.88em;
+    background-color: #2a2a2a;
+    border-radius: 6px;
+    padding: 2px 8px;
+    color: @accent_color;
+}
+
 .section-title {
     font-size: 0.72em;
     font-weight: 700;
@@ -762,6 +771,55 @@ fn app_logo() -> gtk::Image {
     image
 }
 
+fn shortcut_info_row(title: &str, keys: &str) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+    row.set_margin_top(3);
+    row.set_margin_bottom(3);
+    let label = gtk::Label::new(Some(title));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    let key = gtk::Label::new(Some(keys));
+    key.add_css_class("shortcut-key");
+    key.set_halign(gtk::Align::End);
+    row.append(&label);
+    row.append(&key);
+    row
+}
+
+fn keyboard_shortcuts_button() -> gtk::MenuButton {
+    let popover = gtk::Popover::new();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    let heading = gtk::Label::new(Some("Keyboard shortcuts"));
+    heading.add_css_class("title-4");
+    heading.set_xalign(0.0);
+    heading.set_margin_bottom(8);
+    content.append(&heading);
+    for (title, keys) in [
+        ("Select all", "Ctrl+A"),
+        ("Deselect", "Ctrl+D"),
+        ("Toggle selection", "Space"),
+        ("Quit", "Ctrl+Q"),
+        ("Preferences", "Ctrl+,"),
+        ("Import", "Enter"),
+    ] {
+        content.append(&shortcut_info_row(title, keys));
+    }
+    popover.set_child(Some(&content));
+
+    let button = gtk::MenuButton::builder()
+        .icon_name("input-keyboard-symbolic")
+        .popover(&popover)
+        .always_show_arrow(false)
+        .build();
+    button.add_css_class("flat");
+    button.set_tooltip_text(Some("Keyboard shortcuts"));
+    button
+}
+
 fn build_ui(app: &adw::Application) {
     if let Some(settings) = gtk::Settings::default() {
         settings.set_gtk_theme_name(Some("Adwaita:dark"));
@@ -811,6 +869,7 @@ fn build_ui(app: &adw::Application) {
     let preferences_button = gtk::Button::from_icon_name("emblem-system-symbolic");
     preferences_button.add_css_class("flat");
     preferences_button.set_tooltip_text(Some("Preferences"));
+    let shortcuts_button = keyboard_shortcuts_button();
 
     let import_button = gtk::Button::new();
     import_button.add_css_class("suggested-action");
@@ -844,6 +903,7 @@ fn build_ui(app: &adw::Application) {
     title_box.append(&title_text);
     header.set_title_widget(Some(&title_box));
     header.pack_start(&preferences_button);
+    header.pack_start(&shortcuts_button);
     header.pack_end(&import_button);
 
     let source = gtk::Entry::new();
@@ -861,17 +921,17 @@ fn build_ui(app: &adw::Application) {
     }
 
     source.set_editable(false);
-    source.set_tooltip_text(Some("Select a mounted removable device below"));
+    source.set_tooltip_text(Some("Select a local folder or mounted device below"));
     let photo_destination_summary =
         destination_value_label(config.borrow().photo_destination.as_deref());
     let video_destination_summary =
         destination_value_label(config.borrow().video_destination.as_deref());
-    let scan_label = gtk::Label::new(Some("Scan removable media"));
+    let scan_label = gtk::Label::new(Some("Scan media"));
     scan_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     scan_label.set_max_width_chars(22);
     let scan_button = gtk::Button::new();
     scan_button.set_child(Some(&scan_label));
-    scan_button.set_tooltip_text(Some("Scan removable media"));
+    scan_button.set_tooltip_text(Some("Scan media"));
     scan_button.add_css_class("suggested-action");
 
     let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 14);
@@ -1253,6 +1313,37 @@ fn set_all_selected(ui: &Ui, value: bool) {
     });
 }
 
+fn toggle_mark_for_import(ui: &Ui) {
+    if ui.busy.get() {
+        return;
+    }
+    let media_len = ui.media.borrow().len();
+    if media_len == 0 {
+        return;
+    }
+    let target = ui
+        .last_selected
+        .get()
+        .filter(|index| *index < media_len)
+        .or_else(|| {
+            ui.highlighted
+                .borrow()
+                .iter()
+                .position(|highlighted| *highlighted)
+        })
+        .unwrap_or(0);
+    let check = ui
+        .list_checks
+        .borrow()
+        .get(target)
+        .cloned()
+        .or_else(|| ui.grid_checks.borrow().get(target).cloned());
+    if let Some(check) = check {
+        check.set_active(!check.is_active());
+        ui.last_selected.set(Some(target));
+    }
+}
+
 fn install_shortcuts(app: &adw::Application, ui: &Ui) {
     let select_all = gio::SimpleAction::new("select-all", None);
     let ui_select = ui.clone();
@@ -1282,7 +1373,7 @@ fn install_shortcuts(app: &adw::Application, ui: &Ui) {
     app.set_accels_for_action("app.select-all", &["<Primary>a"]);
     app.set_accels_for_action("app.deselect-all", &["<Primary>d"]);
     app.set_accels_for_action("app.preferences", &["<Primary>comma"]);
-    app.set_accels_for_action("app.import", &["<Primary>i"]);
+    app.set_accels_for_action("app.import", &["Return", "KP_Enter"]);
     app.set_accels_for_action("app.quit", &["<Primary>q"]);
 
     let keys = gtk::EventControllerKey::new();
@@ -1290,7 +1381,17 @@ fn install_shortcuts(app: &adw::Application, ui: &Ui) {
     let ui_keys = ui.clone();
     let app_keys = app.clone();
     keys.connect_key_pressed(move |_, key, _, state| {
-        if !state.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        let command = state.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+        let reserved = state.intersects(
+            gtk::gdk::ModifierType::CONTROL_MASK
+                | gtk::gdk::ModifierType::ALT_MASK
+                | gtk::gdk::ModifierType::SUPER_MASK,
+        );
+        if key == gtk::gdk::Key::space && !reserved {
+            toggle_mark_for_import(&ui_keys);
+            return glib::Propagation::Stop;
+        }
+        if !command {
             return glib::Propagation::Proceed;
         }
         match key {
@@ -1349,8 +1450,10 @@ fn install_shortcuts(app: &adw::Application, ui: &Ui) {
         Rc::new(move || open_preferences(ui_shortcut.clone())),
     );
     let ui_shortcut = ui.clone();
+    add_shortcut("Return", Rc::new(move || start_import(ui_shortcut.clone())));
+    let ui_shortcut = ui.clone();
     add_shortcut(
-        "<Primary>i",
+        "KP_Enter",
         Rc::new(move || start_import(ui_shortcut.clone())),
     );
     let app_shortcut = app.clone();
@@ -1683,42 +1786,17 @@ fn scan_selected_device(ui: Ui) {
     }
 }
 
-fn is_removable_source(ui: &Ui, source: &Path) -> bool {
-    if ui
-        .devices
-        .devices
-        .borrow()
-        .iter()
-        .any(|device| source == device.path || source.starts_with(device.path.as_path()))
-    {
-        return true;
-    }
-    if source.starts_with("/run/media") || source.starts_with("/Volumes") {
-        return true;
-    }
-    #[cfg(debug_assertions)]
-    if std::env::var_os("IMPORTAL_SOURCE").is_some() {
-        return true;
-    }
-    false
-}
-
 fn start_scan(ui: Ui) {
     let source = ui.source.text().trim().to_owned();
     if source.is_empty() {
-        eprintln!("Choose a removable device first.");
+        eprintln!("Choose a source folder first.");
         return;
     }
     let source = PathBuf::from(source);
     if !source.is_dir() {
-        eprintln!("The removable device is not mounted.");
+        eprintln!("The source folder is not available.");
         return;
     }
-    if !is_removable_source(&ui, &source) {
-        eprintln!("Importal only reads mounted removable media such as SD cards and USB SSDs.");
-        return;
-    }
-
     let mut options = ScanOptions::new(source).with_config(&ui.config.borrow());
     // Capture time is used for newest-first ordering and keeps paired RAW/JPEG
     // files together even when their modification times differ.
@@ -2180,6 +2258,7 @@ fn open_preferences(ui: Ui) {
         .title("Naming")
         .description("Use {name}, {date:%Y-%m-%d}, {camera_model}, {seq:04} and other tokens.")
         .build();
+    naming.set_margin_top(PREFERENCES_SECTION_GAP);
     let filename_template = adw::EntryRow::builder()
         .title("Filename template")
         .text(config.naming.filename_template.clone())
@@ -2716,17 +2795,13 @@ fn open_preferences(ui: Ui) {
         .build();
     destinations_page.add(&destinations);
     destinations_page.add(&backups);
-    let naming_page = adw::PreferencesPage::builder()
-        .title("Naming")
-        .icon_name("document-edit-symbolic")
-        .build();
-    naming_page.add(&naming);
     let subfolders_page = adw::PreferencesPage::builder()
         .title("Subfolders")
         .icon_name("folder-symbolic")
         .build();
     subfolders_page.add(&subfolders);
     subfolders_page.add(&video_subfolders);
+    subfolders_page.add(&naming);
     subfolders_page.add(&variable_group);
     let appearance_page = adw::PreferencesPage::builder()
         .title("Appearance")
@@ -2746,7 +2821,6 @@ fn open_preferences(ui: Ui) {
 
     dialog.add(&destinations_page);
     dialog.add(&behaviour_page);
-    dialog.add(&naming_page);
     dialog.add(&subfolders_page);
     dialog.add(&appearance_page);
 
@@ -3352,7 +3426,9 @@ fn show_import_summary(ui: &Ui, report: &ImportReport) {
     )));
     summary.set_xalign(0.0);
     summary.set_wrap(true);
-    summary.set_selectable(true);
+    // Keep the summary labels out of the focus/selection path. Otherwise the
+    // selectable label can appear highlighted when the dialog opens.
+    summary.set_selectable(false);
     content.append(&summary);
 
     let close = gtk::Button::with_label("Close");
@@ -3383,7 +3459,10 @@ fn show_import_summary(ui: &Ui, report: &ImportReport) {
     window.add_controller(keys);
 
     window.present();
-    close.grab_focus();
+    let close_focus = close.clone();
+    glib::timeout_add_local_once(Duration::from_millis(50), move || {
+        close_focus.grab_focus();
+    });
 }
 
 fn start_import(ui: Ui) {

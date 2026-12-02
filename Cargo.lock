@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "import-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "anyhow",
  "clap",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "import-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "blake3",
  "chrono",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "import-gui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "chrono",
  "dirs",

@@ -17,6 +17,10 @@ use crate::error::{Error, Result};
 use crate::fileformats::DEFAULT_IGNORED_DIRECTORIES;
 use crate::naming::NamingConfig;
 
+/// Base-level device folders that are scanned by default. These mirror the
+/// defaults used by Rapid Photo Downloader.
+pub const DEFAULT_FOLDERS_TO_SCAN: &[&str] = &["DCIM", "PRIVATE", "MP_ROOT"];
+
 /// Accent color used by the desktop interface.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +76,17 @@ impl GridDensity {
     }
 }
 
+/// What to do when a destination file already exists.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolution {
+    /// Leave the existing destination untouched and skip the source file.
+    #[default]
+    Skip,
+    /// Append a numeric suffix until a free destination name is found.
+    AddIdentifier,
+}
+
 /// User-editable configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -103,6 +118,19 @@ pub struct Config {
     /// Directory names that should never be scanned.
     pub ignored_directories: Vec<String>,
 
+    /// Only scan the base folders listed in `folders_to_scan`.
+    pub scan_specific_folders: bool,
+
+    /// Base-level folders that should be scanned for photos and videos.
+    pub folders_to_scan: Vec<String>,
+
+    /// What to do when a destination file already exists.
+    pub conflict_resolution: ConflictResolution,
+
+    /// Overwrite an existing file at the backup destination instead of
+    /// skipping the backup copy.
+    pub backup_duplicate_overwrite: bool,
+
     /// Filename and subfolder generation preferences.
     pub naming: NamingConfig,
 
@@ -131,6 +159,13 @@ impl Default for Config {
                 .iter()
                 .map(|name| (*name).to_owned())
                 .collect(),
+            scan_specific_folders: true,
+            folders_to_scan: DEFAULT_FOLDERS_TO_SCAN
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            conflict_resolution: ConflictResolution::Skip,
+            backup_duplicate_overwrite: false,
             naming: NamingConfig::default(),
             grid_density: GridDensity::default(),
             accent_color: AccentColor::default(),

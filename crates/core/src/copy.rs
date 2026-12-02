@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::config::ConflictResolution;
 use crate::fileformats::MediaKind;
 use crate::naming::{GeneratedName, NameGenerator, NamingConfig, NamingError};
 use crate::scan::ScannedMedia;
@@ -32,6 +33,8 @@ pub struct CopyOptions {
     pub video_backup_destination: Option<PathBuf>,
     pub verify: bool,
     pub dry_run: bool,
+    pub conflict_resolution: ConflictResolution,
+    pub backup_duplicate_overwrite: bool,
 }
 
 impl Default for CopyOptions {
@@ -43,6 +46,10 @@ impl Default for CopyOptions {
             video_backup_destination: None,
             verify: true,
             dry_run: false,
+            // Preserve the historical safe-rename behavior for library
+            // callers that do not load a user configuration.
+            conflict_resolution: ConflictResolution::AddIdentifier,
+            backup_duplicate_overwrite: false,
         }
     }
 }
@@ -60,6 +67,7 @@ pub struct ImportedFile {
     pub verified: bool,
     pub checksum_verified: bool,
     pub dry_run: bool,
+    pub backup_skipped: bool,
 }
 
 /// A per-file import failure.
@@ -75,6 +83,7 @@ pub struct ImportReport {
     pub dry_run: bool,
     pub imported: Vec<ImportedFile>,
     pub skipped: Vec<SkippedFile>,
+    pub conflicts: Vec<ConflictFile>,
     pub errors: Vec<ImportFailure>,
 }
 
@@ -85,6 +94,10 @@ impl ImportReport {
 
     pub fn skipped_count(&self) -> usize {
         self.skipped.len()
+    }
+
+    pub fn conflict_count(&self) -> usize {
+        self.conflicts.len()
     }
 
     pub fn error_count(&self) -> usize {
@@ -98,6 +111,15 @@ pub struct SkippedFile {
     pub source: PathBuf,
     pub reason: String,
     pub previous_destination: Option<PathBuf>,
+}
+
+/// A destination or backup conflict that was resolved without aborting the
+/// whole import.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConflictFile {
+    pub source: PathBuf,
+    pub destination: Option<PathBuf>,
+    pub reason: String,
 }
 
 /// Errors from a single copy operation.
@@ -134,6 +156,9 @@ pub enum CopyError {
     #[error("no free destination name for {0}")]
     NoFreeName(PathBuf),
 
+    #[error("destination already exists: {0}")]
+    DestinationExists(PathBuf),
+
     #[error("state error: {0}")]
     State(#[from] StateError),
 }
@@ -143,6 +168,7 @@ pub enum CopyError {
 pub enum ImportProgress<'a> {
     Imported(&'a ImportedFile),
     Skipped(&'a SkippedFile),
+    Conflict(&'a ConflictFile),
     Failed(&'a ImportFailure),
 }
 
@@ -250,8 +276,23 @@ impl Importer {
                             progress(ImportProgress::Failed(report.errors.last().unwrap()));
                         }
                     }
+                    if imported.backup_skipped {
+                        report.conflicts.push(ConflictFile {
+                            source: item.path.clone(),
+                            destination: imported.backup.clone(),
+                            reason: "backup file already exists".to_owned(),
+                        });
+                    }
                     report.imported.push(imported);
                     progress(ImportProgress::Imported(report.imported.last().unwrap()));
+                }
+                Err(CopyError::DestinationExists(destination)) => {
+                    report.conflicts.push(ConflictFile {
+                        source: item.path.clone(),
+                        destination: Some(destination),
+                        reason: "destination file already exists".to_owned(),
+                    });
+                    progress(ImportProgress::Conflict(report.conflicts.last().unwrap()));
                 }
                 Err(error) => {
                     report.errors.push(ImportFailure {
@@ -291,6 +332,7 @@ impl Importer {
                 verified: false,
                 checksum_verified: false,
                 dry_run: true,
+                backup_skipped: plan.backup_skipped,
             });
         }
 
@@ -349,6 +391,7 @@ impl Importer {
             verified: self.options.verify,
             checksum_verified,
             dry_run: false,
+            backup_skipped: plan.backup_skipped,
         })
     }
 
@@ -399,24 +442,36 @@ impl Importer {
                 .as_ref()
                 .and_then(|directory| xmp_name.as_ref().map(|name| directory.join(name)));
 
-            let all_paths = [
-                Some(&primary),
-                xmp_primary.as_ref(),
-                backup.as_ref(),
-                xmp_backup.as_ref(),
-            ];
-            if all_paths
-                .iter()
-                .all(|path| path.is_none_or(|path| !path.exists()))
-            {
-                return Ok(CopyPlan {
-                    primary,
-                    backup,
-                    xmp_primary,
-                    xmp_backup,
-                    xmp_source: media.xmp.as_ref().map(|xmp| xmp.path.clone()),
-                });
+            let primary_exists =
+                primary.exists() || xmp_primary.as_ref().is_some_and(|path| path.exists());
+            if primary_exists {
+                match self.options.conflict_resolution {
+                    ConflictResolution::Skip => {
+                        return Err(CopyError::DestinationExists(primary));
+                    }
+                    ConflictResolution::AddIdentifier => continue,
+                }
             }
+
+            let backup_exists = backup.as_ref().is_some_and(|path| path.exists())
+                || xmp_backup.as_ref().is_some_and(|path| path.exists());
+            let mut backup_skipped = false;
+            let (backup, xmp_backup) = if backup_exists && !self.options.backup_duplicate_overwrite
+            {
+                backup_skipped = true;
+                (None, None)
+            } else {
+                (backup, xmp_backup)
+            };
+
+            return Ok(CopyPlan {
+                primary,
+                backup,
+                xmp_primary,
+                xmp_backup,
+                xmp_source: media.xmp.as_ref().map(|xmp| xmp.path.clone()),
+                backup_skipped,
+            });
         }
 
         Err(CopyError::NoFreeName(primary_directory))
@@ -429,6 +484,7 @@ struct CopyPlan {
     xmp_primary: Option<PathBuf>,
     xmp_backup: Option<PathBuf>,
     xmp_source: Option<PathBuf>,
+    backup_skipped: bool,
 }
 
 fn suffixed_name(file_name: &str, suffix: u64) -> String {
@@ -907,5 +963,87 @@ mod tests {
             importer.import(&media(&photo, None, MediaKind::Photo)),
             Err(CopyError::MissingDestination(MediaKind::Photo))
         ));
+    }
+
+    #[test]
+    fn skips_conflicting_destination_when_configured() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let photo = source.path().join("IMG_0001.JPG");
+        fs::write(&photo, b"photo").unwrap();
+        fs::write(destination.path().join("01_IMG_0001.JPG"), b"old").unwrap();
+
+        let mut importer = Importer::new(
+            CopyOptions {
+                photo_destination: Some(destination.path().to_path_buf()),
+                conflict_resolution: ConflictResolution::Skip,
+                ..CopyOptions::default()
+            },
+            naming(),
+        );
+        let report = importer.import_all(&[media(&photo, None, MediaKind::Photo)]);
+
+        assert_eq!(report.imported_count(), 0);
+        assert_eq!(report.conflict_count(), 1);
+        assert_eq!(
+            fs::read(destination.path().join("01_IMG_0001.JPG")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn skips_existing_backup_when_not_overwriting() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let photo = source.path().join("IMG_0001.JPG");
+        fs::write(&photo, b"photo").unwrap();
+        fs::write(backup.path().join("01_IMG_0001.JPG"), b"old-backup").unwrap();
+
+        let mut importer = Importer::new(
+            CopyOptions {
+                photo_destination: Some(destination.path().to_path_buf()),
+                photo_backup_destination: Some(backup.path().to_path_buf()),
+                ..CopyOptions::default()
+            },
+            naming(),
+        );
+        let report = importer.import_all(&[media(&photo, None, MediaKind::Photo)]);
+
+        assert_eq!(report.imported_count(), 1);
+        assert_eq!(report.conflict_count(), 1);
+        assert_eq!(report.imported[0].backup, None);
+        assert_eq!(
+            fs::read(backup.path().join("01_IMG_0001.JPG")).unwrap(),
+            b"old-backup"
+        );
+    }
+
+    #[test]
+    fn overwrites_existing_backup_when_configured() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let photo = source.path().join("IMG_0001.JPG");
+        fs::write(&photo, b"photo").unwrap();
+        fs::write(backup.path().join("01_IMG_0001.JPG"), b"old-backup").unwrap();
+
+        let mut importer = Importer::new(
+            CopyOptions {
+                photo_destination: Some(destination.path().to_path_buf()),
+                photo_backup_destination: Some(backup.path().to_path_buf()),
+                backup_duplicate_overwrite: true,
+                ..CopyOptions::default()
+            },
+            naming(),
+        );
+        let report = importer.import_all(&[media(&photo, None, MediaKind::Photo)]);
+
+        assert_eq!(report.imported_count(), 1);
+        assert_eq!(report.conflict_count(), 0);
+        assert_eq!(
+            fs::read(backup.path().join("01_IMG_0001.JPG")).unwrap(),
+            b"photo"
+        );
     }
 }

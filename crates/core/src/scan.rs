@@ -28,6 +28,8 @@ use crate::xmp::{XmpIndex, XmpSidecar};
 pub struct ScanOptions {
     pub source: PathBuf,
     pub ignore_jpeg_when_raw_exists: bool,
+    pub scan_specific_folders: bool,
+    pub folders_to_scan: Vec<String>,
     pub follow_symlinks: bool,
     pub extract_metadata: bool,
     pub ignored_directories: Vec<String>,
@@ -39,6 +41,8 @@ impl ScanOptions {
         Self {
             source: source.into(),
             ignore_jpeg_when_raw_exists: false,
+            scan_specific_folders: false,
+            folders_to_scan: Vec::new(),
             follow_symlinks: false,
             extract_metadata: false,
             ignored_directories: DEFAULT_IGNORED_DIRECTORIES
@@ -51,6 +55,8 @@ impl ScanOptions {
     /// Apply destination-independent settings from the configuration.
     pub fn with_config(mut self, config: &Config) -> Self {
         self.ignore_jpeg_when_raw_exists = config.ignore_jpeg_when_raw_exists;
+        self.scan_specific_folders = config.scan_specific_folders;
+        self.folders_to_scan = config.folders_to_scan.clone();
         self.follow_symlinks = config.follow_symlinks;
         for directory in &config.ignored_directories {
             if !self.ignored_directories.contains(directory) {
@@ -136,34 +142,69 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
     let mut files_by_directory: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut warnings = Vec::new();
 
-    let walker = WalkDir::new(&options.source)
-        .follow_links(options.follow_symlinks)
-        .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 0 || !entry.file_type().is_dir() {
-                return true;
-            }
-            entry
-                .file_name()
-                .to_str()
-                .map(|name| !ignored.contains(&name.to_ascii_lowercase()))
-                .unwrap_or(true)
-        });
-
-    for entry in walker {
-        match entry {
-            Ok(entry) => {
-                if entry.file_type().is_file() {
-                    let path = entry.into_path();
-                    if let Some(parent) = path.parent() {
-                        files_by_directory
-                            .entry(parent.to_path_buf())
-                            .or_default()
-                            .push(path);
-                    }
+    // Device scans mirror Rapid Photo Downloader: when configured, only
+    // descend into the named base-level folders (DCIM, PRIVATE, MP_ROOT by
+    // default). Fall back to the source root if none of those folders exist,
+    // so selecting an already-opened folder still works.
+    let mut roots = vec![options.source.clone()];
+    if options.scan_specific_folders && !options.folders_to_scan.is_empty() {
+        let wanted: HashSet<String> = options
+            .folders_to_scan
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        roots.clear();
+        if let Ok(entries) = fs::read_dir(&options.source) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let matches = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| wanted.contains(&name.to_ascii_lowercase()));
+                if matches && path.is_dir() {
+                    roots.push(path);
                 }
             }
-            Err(error) => warnings.push(format!("walk error: {error}")),
+        }
+        if roots.is_empty() {
+            warnings.push(format!(
+                "none of the configured folders were found; scanning {} instead",
+                options.source.display()
+            ));
+            roots.push(options.source.clone());
+        }
+    }
+
+    for root in roots {
+        let walker = WalkDir::new(root)
+            .follow_links(options.follow_symlinks)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                entry
+                    .file_name()
+                    .to_str()
+                    .map(|name| !ignored.contains(&name.to_ascii_lowercase()))
+                    .unwrap_or(true)
+            });
+
+        for entry in walker {
+            match entry {
+                Ok(entry) => {
+                    if entry.file_type().is_file() {
+                        let path = entry.into_path();
+                        if let Some(parent) = path.parent() {
+                            files_by_directory
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .push(path);
+                        }
+                    }
+                }
+                Err(error) => warnings.push(format!("walk error: {error}")),
+            }
         }
     }
 
@@ -353,6 +394,42 @@ mod tests {
             .media
             .iter()
             .any(|media| media.path.ends_with("IMG_0001.NEF")));
+    }
+
+    #[test]
+    fn scans_only_configured_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let dcim = temp.path().join("DCIM");
+        fs::create_dir(&dcim).unwrap();
+        touch(&dcim.join("IMG_0001.JPG"), b"jpeg");
+        touch(&temp.path().join("OTHER.JPG"), b"jpeg");
+
+        let mut options = ScanOptions::new(temp.path());
+        options.extract_metadata = false;
+        options.scan_specific_folders = true;
+        options.folders_to_scan = vec!["DCIM".to_owned()];
+        let report = scan(&options).unwrap();
+
+        assert_eq!(report.photo_count(), 1);
+        assert!(report.media[0].path.ends_with("DCIM/IMG_0001.JPG"));
+    }
+
+    #[test]
+    fn falls_back_to_source_when_configured_folders_are_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        touch(&temp.path().join("IMG_0001.JPG"), b"jpeg");
+
+        let mut options = ScanOptions::new(temp.path());
+        options.extract_metadata = false;
+        options.scan_specific_folders = true;
+        options.folders_to_scan = vec!["DCIM".to_owned()];
+        let report = scan(&options).unwrap();
+
+        assert_eq!(report.photo_count(), 1);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("none of the configured folders")));
     }
 
     #[test]

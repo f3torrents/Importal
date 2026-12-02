@@ -19,7 +19,7 @@ use gtk4 as gtk;
 use libadwaita as adw;
 
 use import_core::branding;
-use import_core::config::{AccentColor, Config, GridDensity};
+use import_core::config::{AccentColor, Config, ConflictResolution, GridDensity};
 use import_core::copy::{CopyOptions, ImportProgress, ImportReport, Importer};
 use import_core::fileformats::MediaKind;
 use import_core::naming::ExtensionCase;
@@ -47,6 +47,15 @@ const CSS: &str = r#"
 @define-color popover_fg_color #f2f2f2;
 @define-color dialog_bg_color #1f1f1f;
 @define-color dialog_fg_color #f2f2f2;
+
+/* Newer Adwaita stylesheets resolve accents through CSS custom properties. */
+window,
+popover,
+dialog {
+    --accent-bg-color: __ACCENT__;
+    --accent-fg-color: __ACCENT_FG__;
+    --accent-color: __ACCENT__;
+}
 
 window, .background {
     background-color: #222222;
@@ -246,11 +255,79 @@ entry, button, dropdown, spinbutton {
 }
 
 checkbutton check:checked,
-checkbutton check:indeterminate {
+checkbutton check:indeterminate,
+checkbutton.radio check:checked,
+checkbutton.radio check:indeterminate,
+radiobutton check:checked,
+radiobutton radio:checked {
     background-image: none;
     background-color: __ACCENT__;
     border-color: __ACCENT__;
     color: __ACCENT_FG__;
+}
+
+checkbutton.accent-choice check:checked,
+checkbutton.accent-choice check:indeterminate,
+checkbutton.accent-choice radio:checked,
+checkbutton.accent-choice radio:indeterminate {
+    background-image: none;
+    background-color: __ACCENT__;
+    border-color: __ACCENT__;
+    color: __ACCENT_FG__;
+}
+
+checkbutton.accent-choice check,
+checkbutton.accent-choice radio,
+checkbutton.radio check,
+radiobutton check,
+radiobutton radio {
+    border-color: alpha(@accent_color, 0.55);
+}
+
+.accent-dropdown dropdown > button,
+.accent-dropdown dropdown > button:hover,
+.accent-dropdown dropdown > button:focus {
+    background-image: none;
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
+    border-color: alpha(@accent_color, 0.5);
+}
+
+dropdown > button,
+dropdown > button:hover,
+dropdown > button:focus {
+    background-image: none;
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_color;
+    border-color: alpha(@accent_color, 0.5);
+}
+
+dropdown > popover.menu listview > row:selected,
+dropdown > popover.menu listview > row:hover,
+popover.menu listview > row:selected,
+popover.menu listview > row:hover,
+listview > row:selected {
+    background-image: none;
+    background-color: __ACCENT__;
+    color: __ACCENT_FG__;
+}
+
+dropdown > popover.menu listview > row:selected label,
+dropdown > popover.menu listview > row:selected image,
+popover.menu listview > row:selected label,
+listview > row:selected label {
+    color: __ACCENT_FG__;
+}
+
+entry > text > selection,
+textview > text > selection {
+    background-color: __ACCENT__;
+    color: __ACCENT_FG__;
+}
+
+progressbar > trough > progress {
+    background-image: none;
+    background-color: __ACCENT__;
 }
 
 switch:checked {
@@ -563,6 +640,11 @@ struct PreferenceRows {
     ignore_paired_jpegs: adw::SwitchRow,
     follow_symlinks: adw::SwitchRow,
     eject_after_import: adw::SwitchRow,
+    scan_specific_folders: adw::SwitchRow,
+    folders_to_scan: Rc<RefCell<Vec<String>>>,
+    ignored_paths: Rc<RefCell<Vec<String>>>,
+    conflict_resolution: Rc<Cell<ConflictResolution>>,
+    backup_duplicate_overwrite: Rc<Cell<bool>>,
 }
 
 #[derive(Clone)]
@@ -1827,6 +1909,186 @@ fn install_source_monitors(ui: &Ui) {
     }
 }
 
+fn append_path_row(list: &gtk::ListBox, store: &Rc<RefCell<Vec<String>>>, value: &str) {
+    let row = adw::ActionRow::builder().title(value).build();
+    row.set_activatable(false);
+    let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+    remove.set_tooltip_text(Some("Remove"));
+    remove.set_valign(gtk::Align::Center);
+    remove.add_css_class("flat");
+    row.add_suffix(&remove);
+
+    let list_remove = list.clone();
+    let store_remove = store.clone();
+    let value_remove = value.to_owned();
+    let row_remove = row.clone();
+    remove.connect_clicked(move |_| {
+        store_remove
+            .borrow_mut()
+            .retain(|item| item != &value_remove);
+        list_remove.remove(&row_remove);
+    });
+
+    list.append(&row);
+}
+
+fn prompt_path_value(
+    parent: &gtk::Window,
+    list: &gtk::ListBox,
+    store: &Rc<RefCell<Vec<String>>>,
+    title: &str,
+    placeholder: &str,
+) {
+    let window = gtk::Window::builder()
+        .title(title)
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    let label = gtk::Label::new(Some(title));
+    label.set_xalign(0.0);
+    content.append(&label);
+
+    let entry = gtk::Entry::builder()
+        .placeholder_text(placeholder)
+        .hexpand(true)
+        .build();
+    content.append(&entry);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    buttons.set_margin_top(6);
+    let cancel = gtk::Button::with_label("Cancel");
+    let add = gtk::Button::with_label("Add");
+    add.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&add);
+    content.append(&buttons);
+    window.set_child(Some(&content));
+    window.set_default_widget(Some(&add));
+
+    let window_cancel = window.clone();
+    cancel.connect_clicked(move |_| window_cancel.close());
+
+    let list_add = list.clone();
+    let store_add = store.clone();
+    let entry_add = entry.clone();
+    let window_add = window.clone();
+    add.connect_clicked(move |_| {
+        let value = entry_add.text().trim().to_owned();
+        let duplicate = value.is_empty()
+            || store_add
+                .borrow()
+                .iter()
+                .any(|item| item.eq_ignore_ascii_case(&value));
+        if duplicate {
+            entry_add.grab_focus();
+            return;
+        }
+        store_add.borrow_mut().push(value.clone());
+        append_path_row(&list_add, &store_add, &value);
+        window_add.close();
+    });
+
+    let add_activate = add.clone();
+    entry.connect_activate(move |_| add_activate.emit_clicked());
+
+    let window_key = window.clone();
+    let add_key = add.clone();
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            window_key.close();
+            glib::Propagation::Stop
+        } else if matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter) {
+            add_key.emit_clicked();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+
+    window.present();
+    entry.grab_focus();
+}
+
+fn build_path_list(
+    group: &adw::PreferencesGroup,
+    parent: &gtk::Window,
+    values: &[String],
+    add_title: &str,
+    placeholder: &str,
+) -> (gtk::ListBox, Rc<RefCell<Vec<String>>>) {
+    let store = Rc::new(RefCell::new(values.to_vec()));
+    let list = gtk::ListBox::new();
+    list.set_selection_mode(gtk::SelectionMode::None);
+    list.add_css_class("boxed-list");
+    for value in values {
+        append_path_row(&list, &store, value);
+    }
+
+    let add = gtk::Button::with_label("+");
+    add.set_tooltip_text(Some(add_title));
+    add.set_halign(gtk::Align::Start);
+    add.set_margin_top(4);
+    add.add_css_class("pill");
+    add.add_css_class("suggested-action");
+
+    let list_add = list.clone();
+    let store_add = store.clone();
+    let parent_add = parent.clone();
+    let add_title_owned = add_title.to_owned();
+    let placeholder_owned = placeholder.to_owned();
+    add.connect_clicked(move |_| {
+        prompt_path_value(
+            &parent_add,
+            &list_add,
+            &store_add,
+            &add_title_owned,
+            &placeholder_owned,
+        );
+    });
+
+    let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    container.append(&list);
+    container.append(&add);
+    group.add(&container);
+
+    (list, store)
+}
+
+fn move_hints_to_tooltips(widget: &gtk::Widget) {
+    if let Some(group) = widget.downcast_ref::<adw::PreferencesGroup>() {
+        if let Some(description) = group.description() {
+            group.set_tooltip_text(Some(&description));
+            group.set_description(None);
+        }
+    }
+    if let Some(row) = widget.downcast_ref::<adw::ActionRow>() {
+        // The subfolder preview is live information, not a hint.
+        if !row.has_css_class("subfolder-preview") {
+            if let Some(subtitle) = row.subtitle() {
+                row.set_tooltip_text(Some(&subtitle));
+                row.set_subtitle("");
+            }
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        let next = current.next_sibling();
+        move_hints_to_tooltips(&current);
+        child = next;
+    }
+}
+
 fn open_preferences(ui: Ui) {
     let config = ui.config.borrow().clone();
     let dialog = adw::PreferencesWindow::builder()
@@ -1947,6 +2209,7 @@ fn open_preferences(ui: Ui) {
         .model(&gtk::StringList::new(&style_labels))
         .selected(style_index as u32)
         .build();
+    subfolder_style.add_css_class("accent-dropdown");
     let subfolder_preview = adw::ActionRow::builder()
         .title("Preview")
         .subtitle_lines(2)
@@ -1964,6 +2227,7 @@ fn open_preferences(ui: Ui) {
             ExtensionCase::Lowercase => 2,
         })
         .build();
+    extension_case.add_css_class("accent-dropdown");
     naming.add(&filename_template);
     naming.add(&extension_case);
 
@@ -2028,6 +2292,7 @@ fn open_preferences(ui: Ui) {
         .model(&gtk::StringList::new(&style_labels))
         .selected(video_style_index as u32)
         .build();
+    video_subfolder_style.add_css_class("accent-dropdown");
     let video_subfolder_preview = adw::ActionRow::builder()
         .title("Preview")
         .subtitle_lines(2)
@@ -2290,6 +2555,161 @@ fn open_preferences(ui: Ui) {
     behaviour.add(&follow_symlinks);
     behaviour.add(&eject_after_import);
 
+    let scanning = adw::PreferencesGroup::builder()
+        .title("Scanning")
+        .description("Choose which folders on a card or drive are searched.")
+        .build();
+    scanning.set_margin_top(PREFERENCES_SECTION_GAP);
+    let scan_specific_folders = adw::SwitchRow::builder()
+        .title("Only scan these folders")
+        .subtitle("Search only the base folders listed below.")
+        .active(config.scan_specific_folders)
+        .build();
+    scanning.add(&scan_specific_folders);
+
+    let folders_group = adw::PreferencesGroup::builder()
+        .title("Folders to scan")
+        .description("Base-level folder names such as DCIM, PRIVATE and MP_ROOT.")
+        .build();
+    folders_group.set_margin_top(PREFERENCES_SECTION_GAP);
+    let parent_window: &gtk::Window = dialog.upcast_ref();
+    let (_, folders_to_scan) = build_path_list(
+        &folders_group,
+        parent_window,
+        &config.folders_to_scan,
+        "Add folder",
+        "Folder name, e.g. DCIM",
+    );
+
+    let ignored_group = adw::PreferencesGroup::builder()
+        .title("Ignored paths")
+        .description("Directory names that should never be scanned.")
+        .build();
+    ignored_group.set_margin_top(PREFERENCES_SECTION_GAP);
+    let (_, ignored_paths) = build_path_list(
+        &ignored_group,
+        parent_window,
+        &config.ignored_directories,
+        "Add ignored path",
+        "Path or folder name, e.g. .thumbnails",
+    );
+
+    let error_handling = adw::PreferencesGroup::builder()
+        .title("Error handling")
+        .build();
+    error_handling.set_margin_top(PREFERENCES_SECTION_GAP);
+    let conflict_value = Rc::new(Cell::new(config.conflict_resolution));
+    let skip_download = gtk::CheckButton::new();
+    skip_download.add_css_class("accent-choice");
+    skip_download.set_tooltip_text(Some(
+        "Skip the download and leave the existing destination file untouched.",
+    ));
+    let add_identifier = gtk::CheckButton::new();
+    add_identifier.add_css_class("accent-choice");
+    add_identifier.set_tooltip_text(Some(
+        "Append _1, _2 and so on to the filename so both files are kept.",
+    ));
+    add_identifier.set_group(Some(&skip_download));
+    if config.conflict_resolution == ConflictResolution::Skip {
+        skip_download.set_active(true);
+    } else {
+        add_identifier.set_active(true);
+    }
+    let conflict_value_skip = conflict_value.clone();
+    skip_download.connect_toggled(move |button| {
+        if button.is_active() {
+            conflict_value_skip.set(ConflictResolution::Skip);
+        }
+    });
+    let conflict_value_add = conflict_value.clone();
+    add_identifier.connect_toggled(move |button| {
+        if button.is_active() {
+            conflict_value_add.set(ConflictResolution::AddIdentifier);
+        }
+    });
+
+    let skip_download_row = adw::ActionRow::builder().title("Skip download").build();
+    skip_download_row.set_activatable(true);
+    skip_download_row.set_tooltip_text(Some(
+        "Do not copy this file when a destination file with the same name already exists.",
+    ));
+    skip_download_row.add_prefix(&skip_download);
+    let skip_check = skip_download.clone();
+    skip_download_row.connect_activated(move |_| skip_check.set_active(true));
+
+    let add_identifier_row = adw::ActionRow::builder()
+        .title("Add unique identifier")
+        .build();
+    add_identifier_row.set_activatable(true);
+    add_identifier_row.set_tooltip_text(Some(
+        "Append _1, _2 and so on to the filename so both files are kept.",
+    ));
+    add_identifier_row.add_prefix(&add_identifier);
+    let add_check = add_identifier.clone();
+    add_identifier_row.connect_activated(move |_| add_check.set_active(true));
+
+    let backup_value = Rc::new(Cell::new(config.backup_duplicate_overwrite));
+    let skip_backup = gtk::CheckButton::new();
+    skip_backup.add_css_class("accent-choice");
+    skip_backup.set_tooltip_text(Some(
+        "Keep the existing backup file and skip this backup copy.",
+    ));
+    let overwrite_backup = gtk::CheckButton::new();
+    overwrite_backup.add_css_class("accent-choice");
+    overwrite_backup.set_tooltip_text(Some(
+        "Replace the existing backup file with the imported copy.",
+    ));
+    overwrite_backup.set_group(Some(&skip_backup));
+    if config.backup_duplicate_overwrite {
+        overwrite_backup.set_active(true);
+    } else {
+        skip_backup.set_active(true);
+    }
+    let backup_value_skip = backup_value.clone();
+    skip_backup.connect_toggled(move |button| {
+        if button.is_active() {
+            backup_value_skip.set(false);
+        }
+    });
+    let backup_value_overwrite = backup_value.clone();
+    overwrite_backup.connect_toggled(move |button| {
+        if button.is_active() {
+            backup_value_overwrite.set(true);
+        }
+    });
+
+    let skip_backup_row = adw::ActionRow::builder().title("Skip backup").build();
+    skip_backup_row.set_activatable(true);
+    skip_backup_row.set_tooltip_text(Some(
+        "Keep the existing backup file instead of replacing it.",
+    ));
+    skip_backup_row.add_prefix(&skip_backup);
+    let skip_backup_check = skip_backup.clone();
+    skip_backup_row.connect_activated(move |_| skip_backup_check.set_active(true));
+
+    let overwrite_backup_row = adw::ActionRow::builder().title("Overwrite backup").build();
+    overwrite_backup_row.set_activatable(true);
+    overwrite_backup_row.set_tooltip_text(Some(
+        "Replace the existing backup file with the imported copy.",
+    ));
+    overwrite_backup_row.add_prefix(&overwrite_backup);
+    let overwrite_backup_check = overwrite_backup.clone();
+    overwrite_backup_row.connect_activated(move |_| overwrite_backup_check.set_active(true));
+
+    error_handling.add(&skip_download_row);
+    error_handling.add(&add_identifier_row);
+    error_handling.set_tooltip_text(Some(
+        "Choose what happens when the destination file already exists.",
+    ));
+
+    // A separate titleless group guarantees a visible gap between the
+    // destination and backup choices; PreferencesGroup does not lay out
+    // arbitrary spacer widgets reliably.
+    let backup_handling = adw::PreferencesGroup::builder().build();
+    backup_handling.set_margin_top(12);
+    backup_handling.add(&skip_backup_row);
+    backup_handling.add(&overwrite_backup_row);
+
     let destinations_page = adw::PreferencesPage::builder()
         .title("Destinations")
         .icon_name("folder-symbolic")
@@ -2318,12 +2738,19 @@ fn open_preferences(ui: Ui) {
         .icon_name("document-save-symbolic")
         .build();
     behaviour_page.add(&behaviour);
+    behaviour_page.add(&error_handling);
+    behaviour_page.add(&backup_handling);
+    behaviour_page.add(&scanning);
+    behaviour_page.add(&folders_group);
+    behaviour_page.add(&ignored_group);
 
     dialog.add(&destinations_page);
+    dialog.add(&behaviour_page);
     dialog.add(&naming_page);
     dialog.add(&subfolders_page);
     dialog.add(&appearance_page);
-    dialog.add(&behaviour_page);
+
+    move_hints_to_tooltips(dialog.upcast_ref::<gtk::Widget>());
 
     dialog.connect_visible_page_notify(|window| {
         let window = window.clone();
@@ -2353,6 +2780,11 @@ fn open_preferences(ui: Ui) {
         ignore_paired_jpegs,
         follow_symlinks,
         eject_after_import,
+        scan_specific_folders,
+        folders_to_scan,
+        ignored_paths,
+        conflict_resolution: conflict_value,
+        backup_duplicate_overwrite: backup_value,
     };
     let ui_clone = ui.clone();
     let rows_clone = rows.clone();
@@ -2375,6 +2807,14 @@ fn open_preferences(ui: Ui) {
 
 fn apply_preferences(ui: &Ui, rows: &PreferenceRows) {
     let previous_ignore_jpeg = ui.config.borrow().ignore_jpeg_when_raw_exists;
+    let previous_scan = {
+        let config = ui.config.borrow();
+        (
+            config.scan_specific_folders,
+            config.folders_to_scan.clone(),
+            config.ignored_directories.clone(),
+        )
+    };
     let mut config = ui.config.borrow_mut();
     config.photo_destination = path_from_text(&rows.photo_destination.text());
     config.video_destination = path_from_text(&rows.video_destination.text());
@@ -2409,8 +2849,17 @@ fn apply_preferences(ui: &Ui, rows: &PreferenceRows) {
     config.ignore_jpeg_when_raw_exists = rows.ignore_paired_jpegs.is_active();
     config.follow_symlinks = rows.follow_symlinks.is_active();
     config.eject_after_import = rows.eject_after_import.is_active();
+    config.scan_specific_folders = rows.scan_specific_folders.is_active();
+    config.folders_to_scan = rows.folders_to_scan.borrow().clone();
+    config.ignored_directories = rows.ignored_paths.borrow().clone();
+    config.conflict_resolution = rows.conflict_resolution.get();
+    config.backup_duplicate_overwrite = rows.backup_duplicate_overwrite.get();
 
-    let ignore_jpeg_changed = config.ignore_jpeg_when_raw_exists != previous_ignore_jpeg;
+    let scan_settings_changed = config.scan_specific_folders != previous_scan.0
+        || config.folders_to_scan != previous_scan.1
+        || config.ignored_directories != previous_scan.2;
+    let ignore_jpeg_changed =
+        config.ignore_jpeg_when_raw_exists != previous_ignore_jpeg || scan_settings_changed;
     if let Err(error) = config.save() {
         eprintln!("Could not save preferences: {error}");
         return;
@@ -2874,6 +3323,69 @@ fn finish_import_button(ui: &Ui) {
     ui.import_button.remove_css_class("importing");
 }
 
+fn show_import_summary(ui: &Ui, report: &ImportReport) {
+    let window = gtk::Window::builder()
+        .title("Import complete")
+        .transient_for(&ui.window)
+        .modal(true)
+        .resizable(false)
+        .default_width(360)
+        .build();
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_top(24);
+    content.set_margin_bottom(24);
+    content.set_margin_start(24);
+    content.set_margin_end(24);
+
+    let heading = gtk::Label::new(Some("Import complete"));
+    heading.add_css_class("title-2");
+    heading.set_xalign(0.0);
+    content.append(&heading);
+
+    let summary = gtk::Label::new(Some(&format!(
+        "Copied successfully: {}\nSkipped: {}\nConflicts: {}\nErrors: {}",
+        report.imported_count(),
+        report.skipped_count(),
+        report.conflict_count(),
+        report.error_count()
+    )));
+    summary.set_xalign(0.0);
+    summary.set_wrap(true);
+    summary.set_selectable(true);
+    content.append(&summary);
+
+    let close = gtk::Button::with_label("Close");
+    close.add_css_class("suggested-action");
+    close.set_halign(gtk::Align::End);
+    close.set_margin_top(6);
+    content.append(&close);
+
+    window.set_child(Some(&content));
+    window.set_default_widget(Some(&close));
+
+    let window_close = window.clone();
+    close.connect_clicked(move |_| window_close.close());
+
+    let window_key = window.clone();
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if matches!(
+            key,
+            gtk::gdk::Key::Escape | gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter
+        ) {
+            window_key.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+
+    window.present();
+    close.grab_focus();
+}
+
 fn start_import(ui: Ui) {
     let media: Vec<ScannedMedia> = {
         let media = ui.media.borrow();
@@ -2902,6 +3414,8 @@ fn start_import(ui: Ui) {
         video_backup_destination: config.video_backup_destination.clone(),
         verify: config.verify_copies,
         dry_run: false,
+        conflict_resolution: config.conflict_resolution,
+        backup_duplicate_overwrite: config.backup_duplicate_overwrite,
     };
 
     ui.import_stack.set_visible_child_name("progress");
@@ -2930,6 +3444,7 @@ fn start_import(ui: Ui) {
                 event,
                 ImportProgress::Imported(_)
                     | ImportProgress::Skipped(_)
+                    | ImportProgress::Conflict(_)
                     | ImportProgress::Failed(_)
             ) {
                 processed += 1;
@@ -2980,6 +3495,7 @@ fn poll_import(ui: Ui, receiver: Receiver<ImportMessage>) {
                 if errors == 0 && ui.config.borrow().eject_after_import {
                     eject_source_device(&ui);
                 }
+                show_import_summary(&ui, &report);
                 return glib::ControlFlow::Break;
             }
             Ok(ImportMessage::Done(Err(error))) => {

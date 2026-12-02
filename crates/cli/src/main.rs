@@ -241,6 +241,8 @@ fn import_command(args: ImportArgs) -> Result<()> {
             .or_else(|| config.video_backup_destination.clone()),
         verify: config.verify_copies && !args.no_verify,
         dry_run: args.dry_run,
+        conflict_resolution: config.conflict_resolution,
+        backup_duplicate_overwrite: config.backup_duplicate_overwrite,
     };
 
     let mut importer = Importer::new(options, config.naming.clone());
@@ -321,6 +323,13 @@ fn print_import_progress(progress: &ImportProgress<'_>, dry_run: bool) {
             ),
             None => println!("skipped {} ({})", skipped.source.display(), skipped.reason),
         },
+        ImportProgress::Conflict(conflict) => {
+            println!(
+                "conflict {} ({})",
+                conflict.source.display(),
+                conflict.reason
+            );
+        }
         ImportProgress::Failed(error) => {
             eprintln!("error: {}: {}", error.source.display(), error.message);
         }
@@ -339,6 +348,7 @@ fn print_import_summary(report: &ImportReport) {
         report.imported_count()
     );
     println!("Skipped:  {}", report.skipped_count());
+    println!("Conflicts: {}", report.conflict_count());
     println!("Errors:   {}", report.error_count());
 }
 

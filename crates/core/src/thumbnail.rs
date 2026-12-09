@@ -61,12 +61,20 @@ impl ThumbnailCache {
     /// Return the cache path for a media item, without creating anything.
     pub fn path_for(&self, media: &ScannedMedia) -> PathBuf {
         let mut hasher = blake3::Hasher::new();
-        // v2: thumbnails are now generated with EXIF orientation applied.
-        // Bump this whenever existing cached images may need regeneration.
-        hasher.update(b"thumbnail-v2");
+        // v3: metadata can arrive after the initial fast preview, so include
+        // orientation in the key and regenerate oriented thumbnails later.
+        hasher.update(b"thumbnail-v3");
         hasher.update(media.path.to_string_lossy().as_bytes());
         hasher.update(&media.size.to_le_bytes());
         hasher.update(&media.modified.unwrap_or(0).to_le_bytes());
+        hasher.update(
+            &media
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.orientation)
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
         hasher.update(&self.max_size.to_le_bytes());
         self.directory
             .join(format!("{}.jpg", hasher.finalize().to_hex()))

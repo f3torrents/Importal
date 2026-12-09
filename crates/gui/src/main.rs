@@ -22,6 +22,7 @@ use import_core::branding;
 use import_core::config::{AccentColor, Config, ConflictResolution, GridDensity};
 use import_core::copy::{CopyOptions, ImportProgress, ImportReport, Importer};
 use import_core::fileformats::MediaKind;
+use import_core::metadata_cache::MetadataCache;
 use import_core::naming::ExtensionCase;
 use import_core::scan::{scan, ScanOptions, ScanReport, ScannedMedia};
 use import_core::state::StateDb;
@@ -629,6 +630,13 @@ enum ImportMessage {
     Done(std::result::Result<ImportReport, String>),
 }
 
+enum ScanMessage {
+    /// Fast filesystem-only result, shown immediately.
+    Preview(std::result::Result<ScanReport, String>),
+    /// Same files with metadata and capture-time ordering.
+    Complete(std::result::Result<ScanReport, String>),
+}
+
 #[derive(Clone)]
 struct PreferenceRows {
     photo_destination: adw::EntryRow,
@@ -694,6 +702,8 @@ struct Ui {
     thumbnail_busy: Rc<Cell<bool>>,
     thumbnail_refresh: Rc<Cell<bool>>,
     thumbnail_active: Rc<Cell<u64>>,
+    thumbnail_generation: Rc<Cell<u64>>,
+    view_generation: Rc<Cell<u64>>,
     busy: Rc<Cell<bool>>,
     scan_token: Rc<Cell<u64>>,
     list_building: Rc<Cell<bool>>,
@@ -1154,6 +1164,8 @@ fn build_ui(app: &adw::Application) {
         thumbnail_busy: Rc::new(Cell::new(false)),
         thumbnail_refresh: Rc::new(Cell::new(false)),
         thumbnail_active: Rc::new(Cell::new(0)),
+        thumbnail_generation: Rc::new(Cell::new(0)),
+        view_generation: Rc::new(Cell::new(0)),
         busy: Rc::new(Cell::new(false)),
         scan_token: Rc::new(Cell::new(0)),
         list_building: Rc::new(Cell::new(false)),
@@ -1798,8 +1810,11 @@ fn start_scan(ui: Ui) {
         return;
     }
     let mut options = ScanOptions::new(source).with_config(&ui.config.borrow());
-    // Capture time is used for newest-first ordering and keeps paired RAW/JPEG
-    // files together even when their modification times differ.
+    options.metadata_cache = MetadataCache::open_default().map(Arc::new);
+    // Metadata extraction is expensive on cold cards. Scan filenames first,
+    // display them immediately, then read metadata and apply capture ordering.
+    let mut preview_options = options.clone();
+    preview_options.extract_metadata = false;
     options.extract_metadata = true;
     let token = ui.scan_token.get().wrapping_add(1);
     ui.scan_token.set(token);
@@ -1808,36 +1823,72 @@ fn start_scan(ui: Ui) {
 
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let result = scan(&options).map_err(|error| error.to_string());
-        let _ = sender.send(result);
+        let preview = match scan(&preview_options) {
+            Ok(report) => report,
+            Err(error) => {
+                let _ = sender.send(ScanMessage::Preview(Err(error.to_string())));
+                return;
+            }
+        };
+        if sender.send(ScanMessage::Preview(Ok(preview))).is_err() {
+            return;
+        }
+        let complete = scan(&options).map_err(|error| error.to_string());
+        let _ = sender.send(ScanMessage::Complete(complete));
     });
 
     poll_scan(ui, receiver, token);
 }
 
-fn poll_scan(ui: Ui, receiver: Receiver<std::result::Result<ScanReport, String>>, token: u64) {
+fn poll_scan(ui: Ui, receiver: Receiver<ScanMessage>, token: u64) {
     glib::timeout_add_local(Duration::from_millis(120), move || {
         if ui.scan_token.get() != token {
             return glib::ControlFlow::Break;
         }
-        match receiver.try_recv() {
-            Ok(Ok(report)) => {
-                set_busy(&ui, false);
-                apply_scan(&ui, report);
-                glib::ControlFlow::Break
-            }
-            Ok(Err(error)) => {
-                set_busy(&ui, false);
-                eprintln!("Scan failed: {error}");
-                glib::ControlFlow::Break
-            }
-            Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(TryRecvError::Disconnected) => {
-                set_busy(&ui, false);
-                eprintln!("Scan worker stopped unexpectedly.");
-                glib::ControlFlow::Break
+
+        // Drain everything queued in this tick. With a warm metadata cache the
+        // full result may already be available; applying only that result
+        // avoids a pointless rebuild of the preview view.
+        let mut preview = None;
+        let mut complete = None;
+        loop {
+            match receiver.try_recv() {
+                Ok(ScanMessage::Preview(result)) => preview = Some(result),
+                Ok(ScanMessage::Complete(result)) => {
+                    complete = Some(result);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => break,
             }
         }
+
+        if let Some(result) = complete {
+            match result {
+                Ok(report) => {
+                    apply_scan(&ui, report);
+                }
+                Err(error) => eprintln!("Metadata scan failed: {error}"),
+            }
+            set_busy(&ui, false);
+            return glib::ControlFlow::Break;
+        }
+
+        if let Some(result) = preview {
+            match result {
+                Ok(report) => {
+                    apply_scan(&ui, report);
+                }
+                Err(error) => {
+                    set_busy(&ui, false);
+                    eprintln!("Scan failed: {error}");
+                    return glib::ControlFlow::Break;
+                }
+            }
+            return glib::ControlFlow::Continue;
+        }
+
+        glib::ControlFlow::Continue
     });
 }
 
@@ -1859,6 +1910,42 @@ fn media_group_key(media: &ScannedMedia) -> Option<(PathBuf, String)> {
 
 fn apply_scan(ui: &Ui, mut report: ScanReport) {
     ui.grid_build.set(ui.grid_build.get().wrapping_add(1));
+    ui.view_generation
+        .set(ui.view_generation.get().wrapping_add(1));
+    ui.list_building.set(false);
+    ui.grid_building.set(false);
+    ui.thumbnail_generation
+        .set(ui.thumbnail_generation.get().wrapping_add(1));
+    let previous_state: Option<HashMap<PathBuf, (bool, bool, bool)>> = {
+        let media = ui.media.borrow();
+        if media.is_empty() {
+            None
+        } else {
+            let selected = ui.selected.borrow();
+            let highlighted = ui.highlighted.borrow();
+            let imported = ui.imported.borrow();
+            Some(
+                media
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        (
+                            item.path.clone(),
+                            (
+                                selected.get(index).copied().unwrap_or(true),
+                                highlighted.get(index).copied().unwrap_or(false),
+                                imported.get(index).copied().unwrap_or(false),
+                            ),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+    };
+    let previous_last_path = ui
+        .last_selected
+        .get()
+        .and_then(|index| ui.media.borrow().get(index).map(|item| item.path.clone()));
     // Group a RAW and its paired JPEG under one timestamp so they remain
     // adjacent even if the filesystem modification times differ.
     let mut group_times: HashMap<(PathBuf, String), i64> = HashMap::new();
@@ -1910,11 +1997,26 @@ fn apply_scan(ui: &Ui, mut report: ScanReport) {
             imported_flags[index] = true;
         }
     }
-    ui.selected.replace(vec![true; count]);
-    ui.highlighted.replace(vec![false; count]);
+    let mut selected_flags = vec![true; count];
+    let mut highlighted_flags = vec![false; count];
+    if let Some(previous) = &previous_state {
+        for (index, item) in report.media.iter().enumerate() {
+            if let Some((selected, highlighted, imported)) = previous.get(&item.path) {
+                selected_flags[index] = *selected;
+                highlighted_flags[index] = *highlighted;
+                imported_flags[index] |= *imported;
+            }
+        }
+    }
+    ui.selected.replace(selected_flags);
+    ui.highlighted.replace(highlighted_flags);
     ui.imported.replace(imported_flags);
 
     ui.media.replace(report.media);
+    ui.last_selected.set(
+        previous_last_path
+            .and_then(|path| ui.media.borrow().iter().position(|item| item.path == path)),
+    );
     install_source_monitors(ui);
     update_count_label(ui);
 
@@ -2966,6 +3068,7 @@ fn populate_list(ui: &Ui, token: u64) {
     if ui.list_building.get() || !ui.list_details.borrow().is_empty() {
         return;
     }
+    let generation = ui.view_generation.get();
     if ui.media.borrow().is_empty() {
         return;
     }
@@ -2975,8 +3078,10 @@ fn populate_list(ui: &Ui, token: u64) {
     let ui = ui.clone();
     let mut next = 0usize;
     glib::timeout_add_local(Duration::from_millis(16), move || {
-        if ui.scan_token.get() != token {
-            ui.list_building.set(false);
+        if ui.scan_token.get() != token || ui.view_generation.get() != generation {
+            if ui.view_generation.get() == generation {
+                ui.list_building.set(false);
+            }
             ui.media_scroll.set_sensitive(true);
             return glib::ControlFlow::Break;
         }
@@ -3017,6 +3122,7 @@ fn populate_grid(ui: &Ui, token: u64) {
     if ui.grid_building.get() || !ui.grid_checks.borrow().is_empty() {
         return;
     }
+    let generation = ui.view_generation.get();
     if ui.media.borrow().is_empty() {
         return;
     }
@@ -3029,8 +3135,10 @@ fn populate_grid(ui: &Ui, token: u64) {
     let ui = ui.clone();
     let mut next = 0usize;
     glib::timeout_add_local(Duration::from_millis(16), move || {
-        if ui.scan_token.get() != token {
-            ui.grid_building.set(false);
+        if ui.scan_token.get() != token || ui.view_generation.get() != generation {
+            if ui.view_generation.get() == generation {
+                ui.grid_building.set(false);
+            }
             ui.grid_scroll.set_sensitive(true);
             return glib::ControlFlow::Break;
         }
@@ -3078,6 +3186,9 @@ fn apply_grid_density(ui: &Ui, next: GridDensity) {
         let _ = config.save();
     }
     ui.grid_build.set(ui.grid_build.get().wrapping_add(1));
+    ui.view_generation
+        .set(ui.view_generation.get().wrapping_add(1));
+    ui.grid_building.set(false);
     if ui.view_toggle.is_active() {
         ui.media_grid.remove_all();
         ui.grid_icons.borrow_mut().clear();
@@ -3217,54 +3328,51 @@ fn request_visible_thumbnails(ui: &Ui) {
         ui.thumbnail_refresh.set(true);
         return;
     }
-    let (columns, fallback_row_height, scroll) = if ui.view_toggle.is_active() {
-        let columns = grid_columns_for_width(ui.grid_scroll.width(), ui.grid_density.get());
-        let row_height = match ui.grid_density.get() {
-            GridDensity::Compact => 208.0,
-            GridDensity::Normal => 276.0,
-            GridDensity::Large => 390.0,
-        };
-        (columns, row_height, ui.grid_scroll.vadjustment())
+    let grid = ui.view_toggle.is_active();
+    let columns = if grid {
+        grid_columns_for_width(ui.grid_scroll.width(), ui.grid_density.get())
     } else {
-        (1, 64.0, ui.media_scroll.vadjustment())
+        1
     };
-    let value = scroll.value().max(0.0);
-    let total_rows = media_len.div_ceil(columns).max(1);
-    // Fixed row-height constants drift as the collection grows, especially at
-    // compact density. Derive the real average row height from the scroll
-    // range so the row containing the viewport is always requested.
+    // Use the actual widget bounds rather than deriving rows from scrollbar
+    // range estimates. The previous estimate could request almost every item
+    // in a large grid, forcing all thumbnails to be decoded on startup.
+    let scroll = if grid {
+        ui.grid_scroll.vadjustment()
+    } else {
+        ui.media_scroll.vadjustment()
+    };
+    let value = scroll.value();
+    let page = scroll.page_size();
     let upper = scroll.upper();
-    let row_height = if upper > 1.0 {
-        upper / total_rows as f64
+    let (core_start, core_end) = if upper > 1.0 && page > 0.0 {
+        let first = ((value / upper) * media_len as f64).floor() as usize;
+        let last = (((value + page) / upper) * media_len as f64).ceil() as usize;
+        (first.min(media_len - 1), last.min(media_len - 1))
     } else {
-        fallback_row_height
+        (
+            0,
+            (columns.saturating_mul(3))
+                .saturating_sub(1)
+                .min(media_len - 1),
+        )
     };
-    let page = scroll.page_size().max(row_height * 3.0);
-    let max_row = total_rows.saturating_sub(1);
-    // Load a two-row cushion on either side, clamped to real rows.
-    let first_row = ((value / row_height).floor() as usize)
-        .saturating_sub(2)
-        .min(max_row);
-    let last_row = (((value + page) / row_height).ceil() as usize)
-        .saturating_add(3)
-        .min(max_row);
-    let start = first_row.saturating_mul(columns).min(media_len);
-    let end = last_row
+    let cushion = columns.saturating_mul(2);
+    let start = core_start.saturating_sub(cushion);
+    let mut end = core_end
         .saturating_add(1)
-        .saturating_mul(columns)
+        .saturating_add(cushion)
         .min(media_len);
-    // Prioritise the rows that are actually in the viewport; the cushion
-    // above and below is only a safety net for imperfect row estimates.
-    let core_first_row = ((value / row_height).floor() as usize).min(max_row);
-    let core_last_row = (((value + page) / row_height).ceil() as usize).min(max_row);
-    let core_start = core_first_row.saturating_mul(columns).min(media_len);
-    let core_end = core_last_row
-        .saturating_add(1)
-        .saturating_mul(columns)
-        .min(media_len);
-    let indices: Vec<usize> = (core_start..core_end)
-        .chain(start..core_start)
-        .chain(core_end..end)
+    // Keep each request small; scrolling requests the next visible window.
+    let max_batch = if grid {
+        columns.saturating_mul(12).max(48)
+    } else {
+        120
+    };
+    if end.saturating_sub(start) > max_batch {
+        end = start.saturating_add(max_batch).min(media_len);
+    }
+    let indices: Vec<usize> = (start..end)
         .filter(|index| {
             !ui.thumbnail_paths.borrow().contains_key(index)
                 && !ui.thumbnail_pending.borrow().contains_key(index)
@@ -3280,6 +3388,7 @@ fn request_visible_thumbnails(ui: &Ui) {
     };
     let media = ui.media.borrow().clone();
     let token = ui.scan_token.get();
+    let generation = ui.thumbnail_generation.get();
     let requested = indices.clone();
     let now = Instant::now();
     for index in &indices {
@@ -3338,7 +3447,7 @@ fn request_visible_thumbnails(ui: &Ui) {
                 finish_thumbnail_request(&ui);
             }
         }
-        if ui.scan_token.get() != token {
+        if ui.scan_token.get() != token || ui.thumbnail_generation.get() != generation {
             for index in &requested {
                 pending.borrow_mut().remove(index);
             }

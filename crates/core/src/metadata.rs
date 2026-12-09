@@ -12,11 +12,11 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDateTime};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Where metadata was read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MetadataSource {
     Exiv2,
@@ -24,7 +24,7 @@ pub enum MetadataSource {
 }
 
 /// Embedded metadata common to photos and videos.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MediaMetadata {
     pub source: Option<MetadataSource>,
     pub captured_at: Option<NaiveDateTime>,

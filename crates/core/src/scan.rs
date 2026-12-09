@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -21,6 +22,7 @@ use crate::fileformats::{
     DEFAULT_IGNORED_DIRECTORIES,
 };
 use crate::metadata::{read_metadata, MediaMetadata};
+use crate::metadata_cache::MetadataCache;
 use crate::xmp::{XmpIndex, XmpSidecar};
 
 /// Options controlling a source scan.
@@ -32,6 +34,7 @@ pub struct ScanOptions {
     pub folders_to_scan: Vec<String>,
     pub follow_symlinks: bool,
     pub extract_metadata: bool,
+    pub metadata_cache: Option<Arc<MetadataCache>>,
     pub ignored_directories: Vec<String>,
 }
 
@@ -45,6 +48,7 @@ impl ScanOptions {
             folders_to_scan: Vec::new(),
             follow_symlinks: false,
             extract_metadata: false,
+            metadata_cache: None,
             ignored_directories: DEFAULT_IGNORED_DIRECTORIES
                 .iter()
                 .map(|name| (*name).to_owned())
@@ -210,6 +214,7 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
 
     let mut media = Vec::new();
     let mut ignored_jpegs = Vec::new();
+    let mut new_metadata_entries = 0usize;
 
     for (directory, mut files) in files_by_directory {
         files.sort();
@@ -274,17 +279,39 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
                 warnings.push(format!("ignoring zero-length file: {}", path.display()));
                 continue;
             }
+            let file_size = metadata.len();
 
             let xmp = xmp_index.as_ref().and_then(|index| index.find(&path));
-            let embedded_metadata = options
-                .extract_metadata
-                .then(|| read_metadata(&path))
-                .flatten();
             let modified = metadata
                 .modified()
                 .ok()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
                 .map(|duration| duration.as_secs());
+            let cached_metadata = options
+                .metadata_cache
+                .as_ref()
+                .and_then(|cache| cache.get(&path, file_size, modified));
+            let embedded_metadata = if let Some(metadata) = cached_metadata {
+                // Cached metadata is cheap and lets the fast preview use the
+                // same sort order and orientation as the final scan.
+                Some(metadata)
+            } else if options.extract_metadata {
+                let metadata = read_metadata(&path);
+                if let (Some(cache), Some(metadata)) =
+                    (options.metadata_cache.as_ref(), metadata.as_ref())
+                {
+                    cache.insert(&path, file_size, modified, metadata.clone());
+                    new_metadata_entries += 1;
+                    // Persist progress while scanning large, cold cards so a
+                    // later scan can resume if the app is closed early.
+                    if new_metadata_entries % 64 == 0 {
+                        cache.save();
+                    }
+                }
+                metadata
+            } else {
+                None
+            };
 
             media.push(ScannedMedia {
                 path,
@@ -296,6 +323,10 @@ pub fn scan(options: &ScanOptions) -> Result<ScanReport> {
                 metadata: embedded_metadata,
             });
         }
+    }
+
+    if let Some(cache) = &options.metadata_cache {
+        cache.save();
     }
 
     Ok(ScanReport {

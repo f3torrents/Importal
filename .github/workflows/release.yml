@@ -178,8 +178,13 @@ jobs:
           # Replace any existing, possibly incomplete release for this tag so
           # the workflow is idempotent when a tag is re-pushed.
           gh release delete "${GITHUB_REF_NAME}" --yes --cleanup-tag=false 2>/dev/null || true
+          notes_file=".github/release-notes/${GITHUB_REF_NAME}.md"
+          notes_args=(--generate-notes)
+          if [[ -f "$notes_file" ]]; then
+            notes_args=(--notes-file "$notes_file")
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             "$appimage" "$checksum" \
             --title "Importal ${version}" \
-            --generate-notes \
+            "${notes_args[@]}" \
             --latest
